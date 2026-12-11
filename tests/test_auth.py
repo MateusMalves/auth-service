@@ -233,7 +233,7 @@ def test_admin_create_user_with_role_and_deactivate(client):
     # Deactivated: login refused and live access tokens rejected.
     assert login(
         client, email="carol@example.com", password="CarolPass123"
-    ).status_code == 403
+    ).status_code == 401
     me = client.get("/auth/me", headers=bearer(carol_pair["access_token"]))
     assert me.status_code == 401, me.text
     dead = client.post(

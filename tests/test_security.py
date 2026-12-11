@@ -13,11 +13,12 @@ def test_five_failed_logins_lock_the_account(client):
     for _ in range(4):
         assert login(client, password="WrongPass123").status_code == 401
     # The 5th failure still answers 401 (no lockout oracle), but the
-    # account is now locked: even the right password is refused.
+    # account is now locked: even the right password is refused, with the
+    # same generic 401 as an unknown email — locked state is not leaked.
     assert login(client, password="WrongPass123").status_code == 401
     locked = login(client)
-    assert locked.status_code == 423, locked.text
-    assert locked.json()["code"] == "account_locked"
+    assert locked.status_code == 401, locked.text
+    assert locked.json()["code"] == "invalid_credentials"
 
 
 def test_successful_login_resets_failed_count(client):
@@ -35,7 +36,7 @@ def test_lockout_expires_after_lockout_window(client, monkeypatch):
     assert register(client).status_code == 201
     for _ in range(5):
         login(client, password="WrongPass123")
-    assert login(client).status_code == 423
+    assert login(client).status_code == 401
     # Move the lock into the past directly in the DB.
     from sqlalchemy import update
 
@@ -114,7 +115,19 @@ def test_access_token_with_wrong_type_rejected(client):
     assert resp.status_code == 401, resp.text
 
 
-def test_deactivated_user_login_403(client):
+def test_unknown_email_login_runs_dummy_argon2_check(client):
+    """An unknown email is verified against a dummy Argon2 hash, so its
+    login costs the same work as a wrong password for a real user and
+    the timing does not reveal whether the email is registered."""
+    from app.security import DUMMY_PASSWORD_HASH, verify_password
+
+    assert verify_password("WhateverPass123", DUMMY_PASSWORD_HASH) is False
+    assert verify_password("StrongPass123", DUMMY_PASSWORD_HASH) is False
+    # And the endpoint still answers the generic 401.
+    assert login(client, email="nobody@example.com").status_code == 401
+
+
+def test_deactivated_user_login_401(client):
     assert register(client).status_code == 201
     from sqlalchemy import update
 
@@ -128,6 +141,11 @@ def test_deactivated_user_login_403(client):
         db.commit()
     finally:
         db.close()
+    # Deactivated accounts answer the same generic 401 as unknown emails:
+    # the login endpoint does not reveal whether the account exists, is
+    # locked or is deactivated. (A live access token of a deactivated
+    # user is still rejected on /auth/me, where the caller is already
+    # authenticated, so no enumeration happens there either.)
     resp = login(client)
-    assert resp.status_code == 403, resp.text
-    assert resp.json()["code"] == "account_inactive"
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["code"] == "invalid_credentials"

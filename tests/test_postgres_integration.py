@@ -13,6 +13,7 @@ import threading
 import uuid
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from app.db import Base, make_engine
@@ -70,8 +71,10 @@ def test_postgres_concurrent_refresh_single_winner(pg_client):
     pair = login_pair(pg_client, email=email)
     factory = pg_client.session_factory
     results = []
+    barrier = threading.Barrier(2, timeout=10)
 
     def attempt():
+        barrier.wait()
         with _build_client(factory) as c:
             resp = c.post(
                 "/auth/refresh", json={"refresh_token": pair["refresh_token"]}
@@ -84,6 +87,44 @@ def test_postgres_concurrent_refresh_single_winner(pg_client):
     for t in threads:
         t.join()
     assert sorted(results) == [200, 401], results
+
+
+def test_postgres_audit_events_update_and_delete_rejected(pg_client):
+    from sqlalchemy import delete, text, update
+
+    from app.models import AuditEvent
+
+    email = _unique_email("audit")
+    assert register(pg_client, email=email).status_code == 201
+    login_pair(pg_client, email=email)
+    db = pg_client.session_factory()
+    try:
+        event_id = db.query(AuditEvent).first().id
+        with pytest.raises(SQLAlchemyError):
+            db.execute(
+                update(AuditEvent)
+                .where(AuditEvent.id == event_id)
+                .values(detail="tampered")
+            )
+            db.commit()
+        db.rollback()
+        with pytest.raises(SQLAlchemyError):
+            db.execute(delete(AuditEvent).where(AuditEvent.id == event_id))
+            db.commit()
+        db.rollback()
+        assert db.get(AuditEvent, event_id) is not None
+        triggers = {
+            row[0]
+            for row in db.execute(
+                text(
+                    "SELECT trigger_name FROM information_schema.triggers "
+                    "WHERE event_object_table = 'audit_events'"
+                )
+            )
+        }
+        assert {"audit_events_no_update", "audit_events_no_delete"} <= triggers
+    finally:
+        db.close()
 
 
 def test_postgres_duplicate_email_rejected_by_constraint(pg_client):

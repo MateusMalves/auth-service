@@ -11,8 +11,10 @@ def _client_for(factory):
 
 def test_concurrent_register_same_email_single_winner(file_db):
     results = []
+    barrier = threading.Barrier(2, timeout=10)
 
     def attempt():
+        barrier.wait()
         with _client_for(file_db) as c:
             results.append(register(c).status_code)
 
@@ -31,8 +33,12 @@ def test_concurrent_refresh_single_winner_and_family_revoked(file_db):
         refresh_token = pair["refresh_token"]
 
     results = []
+    # Barrier: both threads must arrive before either fires, so the race
+    # is actually exercised instead of depending on thread scheduling.
+    barrier = threading.Barrier(2, timeout=10)
 
     def attempt():
+        barrier.wait()
         with _client_for(file_db) as c:
             resp = c.post("/auth/refresh", json={"refresh_token": refresh_token})
             results.append((resp.status_code, resp.json()))
@@ -60,7 +66,10 @@ def test_concurrent_failed_logins_lock_once(file_db):
     with _client_for(file_db) as c:
         assert register(c).status_code == 201
 
+    barrier = threading.Barrier(5, timeout=10)
+
     def attempt():
+        barrier.wait()
         with _client_for(file_db) as c:
             login(c, password="WrongPass123")
 
@@ -70,5 +79,9 @@ def test_concurrent_failed_logins_lock_once(file_db):
     for t in threads:
         t.join()
     with _client_for(file_db) as c:
+        # Locked accounts answer the same generic 401 as unknown emails
+        # and wrong passwords (no lockout oracle); the lock is enforced
+        # internally, so even the right password is refused.
         locked = login(c)
-        assert locked.status_code == 423, locked.text
+        assert locked.status_code == 401, locked.text
+        assert locked.json()["code"] == "invalid_credentials"

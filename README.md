@@ -19,8 +19,12 @@ Built with **FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL**
   concurrent refreshes wins. Presenting an already-rotated or revoked
   token is treated as theft/replay: the whole token family is revoked.
 - **Login lockout**: 5 failed logins lock the account for 15 minutes
-  (configurable). Unknown emails and wrong passwords return the same
-  401, so the endpoint cannot enumerate registered emails.
+  (configurable). Unknown email, wrong password, locked account and
+  deactivated account all return the same generic 401
+  (`invalid_credentials`), so the endpoint cannot enumerate registered
+  emails or distinguish locked/deactivated accounts from nonexistent
+  ones. An unknown email is verified against a dummy Argon2 hash, so
+  its response time is similar to a wrong password for a real user.
 - **Password policy**: ≥ 10 characters, upper + lower + digit, and a
   small denylist of common passwords. Hashing is Argon2.
 - **RBAC**: self-registration always creates a `user`; admins can create
@@ -28,7 +32,16 @@ Built with **FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL**
   audit log.
 - **Audit log**: append-only table (`audit_events`) recording
   registrations, logins, failures, lockouts, refreshes, reuse detection,
-  logouts and admin actions.
+  logouts and admin actions. Immutability is enforced by database
+  triggers (PostgreSQL and SQLite, Alembic migration `0002`): `UPDATE`
+  and `DELETE` on `audit_events` are rejected by the database, not just
+  avoided by the application.
+- **Revocation scope**: `logout-all` and `change-password` revoke
+  refresh tokens immediately, but access tokens (JWTs) already issued
+  stay valid until they expire (15 minutes) — a deliberate short-lived
+  token design, not a bug. The one exception is deactivation: a
+  deactivated user's live access tokens are rejected at once, because
+  every request re-checks `is_active` against the database.
 
 ## Endpoints
 
@@ -108,11 +121,16 @@ them against Postgres 16, including the concurrent-refresh race.
 - **No email verification or password reset flow.** Registration does
   not confirm the email address, and there is no forgot-password flow.
 - **Lockout is per-account, not per-IP.** A distributed brute force
-  across many accounts, or a lockout used as a denial-of-service
-  against a known email, is not mitigated.
-- **The audit log is append-only by convention**, not by a database
-  trigger — unlike e.g. a ledger, nothing at the DB level blocks an
-  `UPDATE`/`DELETE` on `audit_events`.
+  across many accounts is not mitigated — and because the lockout is
+  per-account, anyone who knows (or guesses) an email can deliberately
+  lock that account by firing 5 wrong passwords, a denial-of-service
+  against the legitimate owner. There is no per-IP rate limiting to
+  blunt this; adding IP-based throttling / CAPTCHA is the fix, not
+  weakening the lockout.
+- **The audit log is append-only by database trigger** (PostgreSQL and
+  SQLite): `UPDATE`/`DELETE` on `audit_events` are rejected. What the
+  triggers do not cover is a privileged database user dropping the
+  triggers themselves, or tampering outside the application database.
 - **No rate limiting middleware** beyond the account lockout.
 - **Docker Compose was not executed on this machine**; the Compose file
   is provided as a convenience and validated only by inspection.

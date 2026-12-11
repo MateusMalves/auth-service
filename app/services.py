@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -26,6 +27,26 @@ class AuthError(Exception):
         self.status = status
         self.code = code
         self.message = message
+
+
+# Test-only synchronization hook for the refresh race.
+# When a test sets REFRESH_CLAIM_BARRIER to a threading.Barrier, every
+# refresh that reaches the conditional claim waits on it first — after
+# preparing (db.add) its successor row, immediately before the flush +
+# conditional claim UPDATE. That guarantees all concurrent refreshes
+# for the same token have actually arrived at the dispute point before
+# any of them can claim it, so the race is real and deterministic
+# instead of depending on thread scheduling.
+# NOTE on placement: the wait is deliberately BEFORE db.flush(), not
+# after it. A flushed-but-uncommitted successor holds SQLite's single
+# write lock, so a second thread waiting after its own flush could
+# never reach the barrier — the first thread waits for the barrier
+# while the second waits for the lock (circular wait / deadlock).
+# Waiting before the flush avoids that while keeping the hook at the
+# claim step: flush and claim are one indivisible step after the wait.
+# Production behaviour is unchanged: the hook is None by default and
+# the wait is skipped entirely.
+REFRESH_CLAIM_BARRIER: threading.Barrier | None = None
 
 
 def _now() -> datetime:
@@ -246,6 +267,11 @@ def refresh_tokens(db: Session, *, raw_refresh_token: str) -> dict:
             created_at=now,
         )
     )
+    # Test-only hook (see REFRESH_CLAIM_BARRIER): both concurrent
+    # refreshes must be here, successor prepared, before either flushes
+    # and claims. Placed before flush, not after — see the hook comment.
+    if REFRESH_CLAIM_BARRIER is not None:
+        REFRESH_CLAIM_BARRIER.wait(timeout=10)
     db.flush()
     # Conditional claim: only the first concurrent refresh wins the row.
     # The loser sees rowcount 0 and falls into the reuse path below; its

@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
+import app.services
 from app.db import Base, make_engine
 from tests.conftest import _build_client, login, login_pair, register
 
@@ -71,10 +72,12 @@ def test_postgres_concurrent_refresh_single_winner(pg_client):
     pair = login_pair(pg_client, email=email)
     factory = pg_client.session_factory
     results = []
-    barrier = threading.Barrier(2, timeout=10)
+    # Same claim-point barrier as the SQLite concurrency test: both
+    # refreshes must reach the flush + conditional claim before either
+    # can proceed (see REFRESH_CLAIM_BARRIER in app/services.py).
+    app.services.REFRESH_CLAIM_BARRIER = threading.Barrier(2, timeout=10)
 
     def attempt():
-        barrier.wait()
         with _build_client(factory) as c:
             resp = c.post(
                 "/auth/refresh", json={"refresh_token": pair["refresh_token"]}
@@ -82,10 +85,13 @@ def test_postgres_concurrent_refresh_single_winner(pg_client):
             results.append(resp.status_code)
 
     threads = [threading.Thread(target=attempt) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        app.services.REFRESH_CLAIM_BARRIER = None
     assert sorted(results) == [200, 401], results
 
 

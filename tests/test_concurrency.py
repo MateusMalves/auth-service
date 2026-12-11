@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 
+import app.services
 from tests.conftest import _build_client, login, login_pair, register
 
 
@@ -33,21 +34,32 @@ def test_concurrent_refresh_single_winner_and_family_revoked(file_db):
         refresh_token = pair["refresh_token"]
 
     results = []
-    # Barrier: both threads must arrive before either fires, so the race
-    # is actually exercised instead of depending on thread scheduling.
-    barrier = threading.Barrier(2, timeout=10)
+    # Synchronization at the dispute point itself: the hook in
+    # app.services.refresh_tokens makes both threads wait on this
+    # barrier right before the flush + conditional claim UPDATE
+    # (successor row already prepared), so both must have arrived at
+    # the claim for the same token before either can proceed. The old
+    # start-of-thread barrier only proved they started together, not
+    # that they reached the claim together. The hook sits before the
+    # flush, not after it: a flushed-but-uncommitted successor holds
+    # SQLite's single write lock, so waiting after flush would deadlock
+    # (see the REFRESH_CLAIM_BARRIER comment in app/services.py).
+    app.services.REFRESH_CLAIM_BARRIER = threading.Barrier(2, timeout=10)
 
     def attempt():
-        barrier.wait()
         with _client_for(file_db) as c:
             resp = c.post("/auth/refresh", json={"refresh_token": refresh_token})
             results.append((resp.status_code, resp.json()))
 
     threads = [threading.Thread(target=attempt) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        # No global state leaks to other tests.
+        app.services.REFRESH_CLAIM_BARRIER = None
     statuses = sorted(status for status, _ in results)
     assert statuses == [200, 401], results
     # Strict reuse detection: the loser revokes the whole family, so the

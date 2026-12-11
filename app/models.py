@@ -5,12 +5,14 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    DDL,
     Boolean,
     ForeignKey,
     Index,
     Integer,
     String,
     Text,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -108,6 +110,76 @@ class AuditEvent(Base):
         Index("ix_audit_user_created", "user_id", "created_at"),
         Index("ix_audit_type_created", "event_type", "created_at"),
     )
+
+
+# The audit log is append-only at the database level, not just by
+# convention: triggers reject UPDATE and DELETE on audit_events in both
+# PostgreSQL and SQLite. These DDL hooks run on create_all (tests, local
+# dev); the Alembic migration 0002 creates the same triggers for
+# databases built by migrations. Each hook is a single statement: the
+# SQLite driver refuses multi-statement executes.
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE OR REPLACE FUNCTION prevent_audit_events_mutation()
+        RETURNS trigger AS $$
+        BEGIN
+            RAISE EXCEPTION 'audit_events is append-only';
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    ).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER audit_events_no_update
+            BEFORE UPDATE ON audit_events
+            FOR EACH ROW EXECUTE FUNCTION prevent_audit_events_mutation();
+        """
+    ).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER audit_events_no_delete
+            BEFORE DELETE ON audit_events
+            FOR EACH ROW EXECUTE FUNCTION prevent_audit_events_mutation();
+        """
+    ).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+            BEFORE UPDATE ON audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'audit_events is append-only');
+            END;
+        """
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        """
+        CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+            BEFORE DELETE ON audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'audit_events is append-only');
+            END;
+        """
+    ).execute_if(dialect="sqlite"),
+)
 
 
 __all__ = ["AuditEvent", "RefreshToken", "Role", "User"]

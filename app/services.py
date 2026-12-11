@@ -11,6 +11,7 @@ from app.config import settings
 from app.models import AuditEvent, RefreshToken, Role, User
 from app.security import (
     COMMON_PASSWORDS,
+    DUMMY_PASSWORD_HASH,
     create_access_token,
     generate_refresh_token,
     hash_password,
@@ -136,25 +137,37 @@ def register_user(
 
 
 def authenticate(db: Session, *, email: str, password: str) -> dict:
-    """Login. Wrong password and unknown email return the same 401 so the
-    endpoint cannot be used to enumerate registered emails."""
+    """Login. Unknown email, wrong password, locked account and
+    deactivated account all return the same generic 401, so the endpoint
+    cannot be used to enumerate registered emails or to distinguish
+    locked/deactivated accounts from nonexistent ones. The lockout and
+    deactivation are still enforced — and audited — internally; only the
+    response hides the reason. Timing is kept similar across paths: an
+    unknown email is verified against a dummy Argon2 hash, and a locked
+    or deactivated account still goes through the real password check
+    before being refused."""
     now = _now()
     user = db.execute(
         select(User).where(User.email == email.strip().lower())
     ).scalar_one_or_none()
     if user is None:
+        # Same Argon2 cost as a wrong password for a real user.
+        verify_password(password, DUMMY_PASSWORD_HASH)
         _audit(db, user_id=None, event_type="login_failed", detail="unknown email")
         db.commit()
         raise AuthError(401, "invalid_credentials", "Invalid email or password.")
+    password_ok = verify_password(password, user.password_hash)
     if user.locked_until is not None and user.locked_until > now:
-        raise AuthError(
-            423,
-            "account_locked",
-            f"Account locked until {user.locked_until.isoformat()}.",
-        )
+        _audit(db, user_id=user.id, event_type="login_failed", detail="account locked")
+        db.commit()
+        raise AuthError(401, "invalid_credentials", "Invalid email or password.")
     if not user.is_active:
-        raise AuthError(403, "account_inactive", "Account is deactivated.")
-    if not verify_password(password, user.password_hash):
+        _audit(
+            db, user_id=user.id, event_type="login_failed", detail="account inactive"
+        )
+        db.commit()
+        raise AuthError(401, "invalid_credentials", "Invalid email or password.")
+    if not password_ok:
         db.execute(
             update(User)
             .where(User.id == user.id)

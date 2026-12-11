@@ -13,6 +13,13 @@ from app.config import settings
 
 _hasher = PasswordHasher()
 
+# Hash of a random password that is never stored anywhere else and can
+# never be supplied by a caller. Verifying an unknown email against it
+# costs the same Argon2 work as verifying a real user's wrong password,
+# so the login timing does not reveal whether the email is registered.
+_DUMMY_PASSWORD = secrets.token_urlsafe(32)
+DUMMY_PASSWORD_HASH = _hasher.hash(_DUMMY_PASSWORD)
+
 # Small denylist for the most abused passwords; the length/complexity
 # rules in services.py do the rest. This is a demo denylist, not a
 # breached-password database (that would need an external check).
